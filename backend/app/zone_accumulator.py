@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import sys
 from datetime import datetime, timezone
 from typing import Any
 
@@ -536,19 +537,22 @@ async def run_for_tenant(tenant_id: str) -> None:
         await _delete_stale_zones(tenant_id, parcel_id, keep_ids)
 
 
-async def main() -> None:
-    """CLI entry point — called by the CronJob."""
+async def main() -> int:
+    """CLI entry point — called by the CronJob. Returns the exit code: 1 if any tenant failed."""
     logging.basicConfig(level=logging.INFO)
     tenants = discover_tenants("MONITORED_TENANTS")
     if not tenants:
-        logger.error("zone-accumulator: no tenants to process")
-        return
+        logger.warning("zone-accumulator: no tenants to process")
+        return 0
+    failed = 0
     for tenant_id in tenants:
         try:
             await run_for_tenant(tenant_id)
         except Exception:
+            failed += 1
             logger.exception("Zone generation failed for tenant %s", tenant_id)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

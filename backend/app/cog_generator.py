@@ -875,6 +875,7 @@ async def run_for_tenant(
             geometry=geometry,
             metrics=flat_metrics,
             observed_at=observed_at,
+            one_per_day=True,
         )
         await guard_frozen_metrics(tenant_id, parcel_id, flat_metrics)
         await upsert_record(tenant_id, record)

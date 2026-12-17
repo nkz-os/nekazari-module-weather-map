@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from app.sources import (
+    ParcelListingError,
     _haversine,
     fetch_tenant_parcels,
     find_nearby_sensors,
@@ -205,36 +206,57 @@ class TestFetchTenantParcels:
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_empty_list_on_http_error(self):
-        """Returns empty list on HTTP error (e.g. 404)."""
+    async def test_http_error_is_not_an_empty_tenant(self):
+        """An HTTP error raises: it must never read as "no parcels"."""
         http_error = httpx.HTTPStatusError(
             "404 Not Found",
             request=MagicMock(),
             response=MagicMock(status_code=404),
         )
         with self._mock_client([], raise_for_status=http_error) as _:
-            result = await fetch_tenant_parcels("test-tenant")
-
-        assert result == []
+            with pytest.raises(ParcelListingError):
+                await fetch_tenant_parcels("test-tenant")
 
     @pytest.mark.asyncio
-    async def test_empty_list_on_network_error(self):
-        """Returns empty list when the HTTP request itself fails."""
+    async def test_tenant_the_broker_never_stored_has_no_parcels(self):
+        """Orion answers 404 NonExistingTenant until a tenant's first entity."""
+        response = MagicMock(status_code=404)
+        response.json.return_value = {
+            "type": "https://uri.etsi.org/ngsi-ld/errors/NonExistingTenant"}
+        error = httpx.HTTPStatusError("404", request=MagicMock(), response=response)
+        with self._mock_client([], raise_for_status=error) as _:
+            assert await fetch_tenant_parcels("test-tenant") == []
+
+    @pytest.mark.asyncio
+    async def test_refused_connection_is_retried(self, monkeypatch):
+        """The job's pod can start before the broker or its own network is up."""
+        from app import sources
+        monkeypatch.setattr(sources, "CONNECT_RETRY_DELAYS_S", (0, 0))
+        answer = MagicMock()
+        answer.json.return_value = []
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.post.side_effect = [httpx.ConnectError("refused"), httpx.ConnectError("refused"), answer]
+        with patch("httpx.AsyncClient", return_value=mock_client):
+            assert await fetch_tenant_parcels("test-tenant") == []
+        assert mock_client.post.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_network_error_is_not_an_empty_tenant(self):
+        """A request that cannot be made raises."""
         with patch(
             "httpx.AsyncClient",
             side_effect=ConnectionError("DNS resolution failed"),
         ):
-            result = await fetch_tenant_parcels("test-tenant")
-
-        assert result == []
+            with pytest.raises(ParcelListingError):
+                await fetch_tenant_parcels("test-tenant")
 
     @pytest.mark.asyncio
-    async def test_empty_list_on_non_list_response(self):
-        """Returns empty list if Orion returns a non-list (e.g. error object)."""
+    async def test_non_list_response_is_not_an_empty_tenant(self):
+        """A non-list answer (e.g. an error object) raises."""
         with self._mock_client({"error": "Internal"}) as _:
-            result = await fetch_tenant_parcels("test-tenant")
-
-        assert result == []
+            with pytest.raises(ParcelListingError):
+                await fetch_tenant_parcels("test-tenant")
 
     @pytest.mark.asyncio
     async def test_parcel_listing_pages_past_20(self, monkeypatch):
@@ -293,7 +315,7 @@ class TestFetchTenantParcels:
         assert len(result) == 101 and calls["n"] == 2
 
     @pytest.mark.asyncio
-    async def test_failure_on_a_later_page_returns_nothing(self):
+    async def test_failure_on_a_later_page_raises(self):
         """A partial listing is never returned as if it were the whole tenant."""
         first = [{"id": f"urn:ngsi-ld:AgriParcel:p{i}", "location": {"type": "Point", "coordinates": [0, 0]}}
                  for i in range(100)]
@@ -314,20 +336,20 @@ class TestFetchTenantParcels:
         mock_client.__aenter__.return_value = mock_client
         mock_client.post.side_effect = _post
         with patch("httpx.AsyncClient", return_value=mock_client):
-            assert await fetch_tenant_parcels("test-tenant") == []
+            with pytest.raises(ParcelListingError):
+                await fetch_tenant_parcels("test-tenant")
 
     @pytest.mark.asyncio
-    async def test_empty_context_url_is_refused_loudly(self, monkeypatch, caplog):
+    async def test_empty_context_url_is_refused_loudly(self, monkeypatch):
         """An empty CONTEXT_URL sends `Link: <>`, which Orion answers with 400."""
         from app import sources
         monkeypatch.setattr(sources.settings, "context_url", "")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         with patch("httpx.AsyncClient", return_value=mock_client):
-            with caplog.at_level("ERROR"):
-                assert await fetch_tenant_parcels("test-tenant") == []
+            with pytest.raises(ParcelListingError, match="CONTEXT_URL"):
+                await fetch_tenant_parcels("test-tenant")
         mock_client.post.assert_not_called()
-        assert "CONTEXT_URL" in caplog.text
 
 
 class TestCogPathFormat:
