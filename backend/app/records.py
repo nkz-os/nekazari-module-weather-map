@@ -138,9 +138,16 @@ def build_agri_parcel_record(
     geometry: dict[str, Any],
     metrics: dict[str, float],
     observed_at: str,
+    one_per_day: bool = False,
 ) -> dict[str, Any]:
-    """Return an NGSI-LD AgriParcelRecord dict (no @context; added by the SDK)."""
+    """Return an NGSI-LD AgriParcelRecord dict (no @context; added by the SDK).
+
+    ``one_per_day`` puts only the day in the id, so a nightly run that is
+    repeated finds its record already there instead of adding a second one.
+    """
     ts_compact = re.sub(r"[^0-9]", "", observed_at)
+    if one_per_day:
+        ts_compact = ts_compact[:8] + "000000"
     entity: dict[str, Any] = {
         "id": f"urn:ngsi-ld:AgriParcelRecord:weather-{tenant_id}-{_parcel_short(parcel_id)}-{ts_compact}",
         "type": "AgriParcelRecord",

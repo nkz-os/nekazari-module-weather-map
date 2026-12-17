@@ -7,6 +7,7 @@ returns ``None`` on error — callers check for ``None`` rather than catching.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from datetime import date, datetime, timedelta, timezone
@@ -763,6 +764,33 @@ async def fetch_entity_attr(
 
 _PARCEL_PAGE_SIZE = 100
 _PARCEL_MAX_PAGES = 100
+CONNECT_RETRY_DELAYS_S = (2, 5, 10, 20)
+
+
+class ParcelListingError(RuntimeError):
+    """A tenant's parcels could not be listed. Never means "no parcels"."""
+
+
+async def _post_retrying_connect(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+    """POST, waiting out a broker or a pod network that is not up yet. Only connects are retried."""
+    for delay in CONNECT_RETRY_DELAYS_S:
+        try:
+            return await client.post(url, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            logger.warning("Orion not reachable, next attempt in %s s: %s", delay, exc)
+            await asyncio.sleep(delay)
+    return await client.post(url, **kwargs)
+
+
+def _is_unknown_tenant(exc: httpx.HTTPStatusError) -> bool:
+    """Orion answers 404 NonExistingTenant until it stores a tenant's first entity."""
+    if exc.response.status_code != 404:
+        return False
+    try:
+        body = exc.response.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and str(body.get("type", "")).endswith("NonExistingTenant")
 
 
 async def fetch_tenant_parcels(tenant_id: str) -> list[dict[str, Any]]:
@@ -775,17 +803,13 @@ async def fetch_tenant_parcels(tenant_id: str) -> list[dict[str, Any]]:
     and optionally ``name`` / ``description``.
 
     Pages through every parcel (limit + offset until a short page).
-    Returns an empty list on error or if no parcels exist.
+    Returns an empty list only when the tenant has no parcels; raises
+    ParcelListingError when they cannot be listed.
     """
     if not settings.context_url:
         # An empty CONTEXT_URL turns the Link header into `<>`, which Orion
         # answers with 400: say what is wrong instead of failing downstream.
-        logger.error(
-            "fetch_tenant_parcels(tenant=%s): CONTEXT_URL is not set; "
-            "cannot list parcels",
-            tenant_id,
-        )
-        return []
+        raise ParcelListingError(f"tenant {tenant_id}: CONTEXT_URL is not set")
     headers = {
         "NGSILD-Tenant": tenant_id,
         "Fiware-Service": tenant_id,
@@ -806,7 +830,8 @@ async def fetch_tenant_parcels(tenant_id: str) -> list[dict[str, Any]]:
             # Orion pages at 20 by default: ask for explicit pages and keep
             # going until one comes back short.
             for page_no in range(_PARCEL_MAX_PAGES):
-                resp = await client.post(
+                resp = await _post_retrying_connect(
+                    client,
                     f"{settings.orion_url}/ngsi-ld/v1/entityOperations/query",
                     params={
                         "options": "keyValues",
@@ -819,11 +844,8 @@ async def fetch_tenant_parcels(tenant_id: str) -> list[dict[str, Any]]:
                 resp.raise_for_status()
                 data = resp.json()
                 if not isinstance(data, list):
-                    logger.warning(
-                        "fetch_tenant_parcels(tenant=%s): unexpected response type %s",
-                        tenant_id, type(data).__name__,
-                    )
-                    return []
+                    raise ParcelListingError(
+                        f"tenant {tenant_id}: unexpected response type {type(data).__name__}")
 
                 for entity in data:
                     location = entity.get("location")
@@ -841,18 +863,15 @@ async def fetch_tenant_parcels(tenant_id: str) -> list[dict[str, Any]]:
 
                 if len(data) < _PARCEL_PAGE_SIZE:
                     return parcels
-            logger.error(
-                "fetch_tenant_parcels(tenant=%s): more than %d parcels, "
-                "refusing a truncated listing",
-                tenant_id, _PARCEL_MAX_PAGES * _PARCEL_PAGE_SIZE,
-            )
+            # Never hand back a partial listing as if it were the whole tenant.
+            raise ParcelListingError(
+                f"tenant {tenant_id}: more than {_PARCEL_MAX_PAGES * _PARCEL_PAGE_SIZE} parcels")
+    except ParcelListingError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, httpx.HTTPStatusError) and _is_unknown_tenant(exc):
             return []
-    except Exception:
-        # Never hand back a partial listing as if it were the whole tenant.
-        logger.exception(
-            "fetch_tenant_parcels(tenant=%s) failed", tenant_id,
-        )
-        return []
+        raise ParcelListingError(f"tenant {tenant_id}: {exc!r}") from exc
 
 
 async def fetch_agri_parcel(

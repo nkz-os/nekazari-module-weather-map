@@ -33,16 +33,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-async def main() -> None:
+async def main() -> int:
     """Fetch tenant parcels and run COG generation for all configured tenants.
 
     Reads tenant IDs from the ``COG_TENANTS`` environment variable
-    (comma-separated).  If empty, logs a warning and exits.
+    (comma-separated), else from the installation registry.
+
+    A tenant that fails does not stop the others. Returns the exit code: 1 if any failed.
     """
     tenant_ids = discover_tenants("COG_TENANTS")
     if not tenant_ids:
         logger.warning("cog-generator: no tenants to process")
-        return
+        return 0
 
     # The run's own day. The 5-day look-back is no longer a window of this
     # script: weather-api /daily supplies the running day and the last closed
@@ -50,18 +52,26 @@ async def main() -> None:
     date_to = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     date_from = date_to
 
+    failed = 0
     for tenant_id in tenant_ids:
         logger.info(
             "Starting COG generation for tenant '%s' [%s → %s]",
             tenant_id, date_from, date_to,
         )
 
-        parcels = await fetch_tenant_parcels(tenant_id)
-
-        await run_for_tenant(tenant_id, parcels, date_from, date_to)
+        try:
+            # A failed listing must not reach run_for_tenant: with no parcels it
+            # clears the tenant's raster pointers.
+            parcels = await fetch_tenant_parcels(tenant_id)
+            await run_for_tenant(tenant_id, parcels, date_from, date_to)
+        except Exception:
+            failed += 1
+            logger.exception("COG generation failed for tenant '%s'", tenant_id)
+            continue
 
         logger.info("COG generation complete for tenant '%s'", tenant_id)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))
